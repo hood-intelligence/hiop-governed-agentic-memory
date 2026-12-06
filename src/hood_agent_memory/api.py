@@ -90,7 +90,7 @@ class HoodAgentMemoryService:
                 d["receipt_id"] = rec["receipt_id"]
                 return d
         if body.get("human_approve"):
-            self.gateway.human_approve(agent_id=agent_id, effect_id=tool)
+            self.gateway.human_approve(agent_id=agent_id, effect_id=tool, params=params)
         decision = self.gateway.authorize(
             agent_id=agent_id, tool_name=tool, params=params, prompt_claims=claims
         )
