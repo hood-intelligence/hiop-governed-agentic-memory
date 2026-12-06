@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -26,6 +27,26 @@ ALIASES.setdefault("market.offer_submit", "market.offer_submit")
 ALIASES.setdefault("submit_offer", "market.offer_submit")
 
 
+_PRINCIPAL_ROUTES = frozenset(
+    {
+        "/v1/agent/memory",
+        "/v1/agent/memory/search",
+        "/v1/agent/decision",
+        "/v1/agent/action",
+        "/v1/agent/receipt",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Authenticated caller identity, established by the transport layer."""
+
+    agent_id: str
+    tenant_id: str
+    can_approve: bool = False
+
+
 class HoodAgentMemoryService:
     """Stateful service for one agent session (demo / Lambda)."""
 
@@ -42,24 +63,52 @@ class HoodAgentMemoryService:
             agent_id="ops-memory-agent", skill_evidence=self.skill.to_evidence()
         )
 
-    def remember(self, body: dict[str, Any]) -> dict[str, Any]:
+    @staticmethod
+    def _scope(
+        principal: Principal | None,
+        agent_id: str | None,
+        tenant_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Resolve the effective (agent_id, tenant_id).
+
+        With an authenticated principal the identity comes from the principal only;
+        request-supplied values are accepted solely if they match it.
+        Without a principal (trusted in-process callers such as the demo) the
+        previous defaults apply.
+        """
+        if principal is None:
+            return (agent_id or "ops-memory-agent", tenant_id or "tenant-mission")
+        if agent_id and agent_id != principal.agent_id:
+            raise PermissionError("agent_id outside authenticated scope")
+        if tenant_id and tenant_id != principal.tenant_id:
+            raise PermissionError("tenant_id outside authenticated scope")
+        return principal.agent_id, principal.tenant_id
+
+    def remember(self, body: dict[str, Any], principal: Principal | None = None) -> dict[str, Any]:
+        agent_id, tenant_id = self._scope(principal, body.get("agent_id"), body.get("tenant_id"))
+        if principal is not None:
+            policy = self.memory.load_policy(agent_id)
+            if policy and policy.get("tenant_id") != tenant_id:
+                raise PermissionError("agent belongs to another tenant")
         eid = self.memory.remember(
-            agent_id=body.get("agent_id") or "ops-memory-agent",
-            tenant_id=body.get("tenant_id") or "tenant-mission",
+            agent_id=agent_id,
+            tenant_id=tenant_id,
             kind=body["kind"],
             content=body.get("content") or {},
             text_for_embed=body.get("text_for_embed"),
         )
         return {"ok": True, "episode_id": eid, "product": "HOOD-AGENT-MEMORY-V1"}
 
-    def search(self, query: dict[str, Any]) -> dict[str, Any]:
-        agent_id = query.get("agent_id") or "ops-memory-agent"
+    def search(self, query: dict[str, Any], principal: Principal | None = None) -> dict[str, Any]:
+        agent_id, tenant_id = self._scope(principal, query.get("agent_id"), query.get("tenant_id"))
         q = query.get("q") or query.get("query") or ""
         kind = query.get("kind")
         if q:
             hits = self.memory.semantic_search(agent_id=agent_id, query=q, limit=10)
         else:
             hits = self.memory.recall(agent_id=agent_id, kind=kind, limit=20)
+        if principal is not None:
+            hits = [h for h in hits if h.get("tenant_id") == tenant_id]
         return {
             "ok": True,
             "hits": hits,
@@ -67,8 +116,14 @@ class HoodAgentMemoryService:
             "skill_id": self.skill.skill_id,
         }
 
-    def decide(self, body: dict[str, Any]) -> dict[str, Any]:
-        agent_id = body.get("agent_id") or "ops-memory-agent"
+    def decide(self, body: dict[str, Any], principal: Principal | None = None) -> dict[str, Any]:
+        agent_id, tenant_id = self._scope(principal, body.get("agent_id"), body.get("tenant_id"))
+        if principal is not None:
+            policy = self.memory.load_policy(agent_id)
+            if policy and policy.get("tenant_id") != tenant_id:
+                raise PermissionError("agent policy belongs to another tenant")
+            if body.get("human_approve") and not principal.can_approve:
+                raise PermissionError("principal is not authorized to approve effects")
         tool = body.get("tool") or body.get("effect")
         params = body.get("params") or {}
         claims = strip_memory_authority_claims(self.skill, body.get("prompt_claims") or {})
@@ -98,29 +153,57 @@ class HoodAgentMemoryService:
         decision["skill_stripped_memory_claims"] = True
         return decision
 
-    def act(self, body: dict[str, Any]) -> dict[str, Any]:
+    def act(self, body: dict[str, Any], principal: Principal | None = None) -> dict[str, Any]:
         decision = body.get("decision") or {}
+        if principal is not None and decision.get("agent_id") != principal.agent_id:
+            raise PermissionError("decision outside authenticated scope")
         return self.gateway.execute(decision)
 
-    def receipt(self, receipt_id: str) -> dict[str, Any]:
+    def receipt(self, receipt_id: str, principal: Principal | None = None) -> dict[str, Any]:
         for r in self.memory.all_receipts():
-            if r.get("receipt_id") == receipt_id:
-                return {"ok": True, "receipt": r}
+            if r.get("receipt_id") != receipt_id:
+                continue
+            if principal is not None and (
+                r.get("agent_id") != principal.agent_id
+                or r.get("tenant_id", principal.tenant_id) != principal.tenant_id
+            ):
+                break
+            return {"ok": True, "receipt": r}
         return {"ok": False, "error": "not_found"}
 
-    def handle(self, method: str, path: str, body: dict | None = None, query: dict | None = None) -> dict[str, Any]:
+    def handle(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        query: dict | None = None,
+        principal: Principal | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a /v1/agent request.
+
+        ``principal`` must be derived by the transport from authenticated
+        credentials (never from the request body, query or unsigned headers).
+        All /v1/agent data routes fail closed when it is absent.
+        """
         body = body or {}
         query = query or {}
-        if method == "POST" and path.rstrip("/") == "/v1/agent/memory":
-            return self.remember(body)
-        if method == "GET" and path.rstrip("/") == "/v1/agent/memory/search":
-            return self.search(query)
-        if method == "POST" and path.rstrip("/") == "/v1/agent/decision":
-            return self.decide(body)
-        if method == "POST" and path.rstrip("/") == "/v1/agent/action":
-            return self.act(body)
-        if method == "GET" and path.rstrip("/") == "/v1/agent/receipt":
-            return self.receipt(query.get("receipt_id") or "")
+        route = path.rstrip("/")
+        if route in _PRINCIPAL_ROUTES:
+            if principal is None:
+                return {"ok": False, "error": "unauthorized"}
+            try:
+                if method == "POST" and route == "/v1/agent/memory":
+                    return self.remember(body, principal)
+                if method == "GET" and route == "/v1/agent/memory/search":
+                    return self.search(query, principal)
+                if method == "POST" and route == "/v1/agent/decision":
+                    return self.decide(body, principal)
+                if method == "POST" and route == "/v1/agent/action":
+                    return self.act(body, principal)
+                if method == "GET" and route == "/v1/agent/receipt":
+                    return self.receipt(query.get("receipt_id") or "", principal)
+            except PermissionError:
+                return {"ok": False, "error": "forbidden"}
         if method == "POST" and path.rstrip("/") == "/v1/agent/demo/sniper":
             from hood_agent_memory.sniper_demo import run_sniper_demo
 
