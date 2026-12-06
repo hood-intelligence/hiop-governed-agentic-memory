@@ -147,7 +147,9 @@ class GovernedMemoryAgent:
                 execution = self.gateway.execute(decision)
             elif decision.get("require_approval") and step.get("human_approve"):
                 self.gateway.human_approve(
-                    agent_id=self.agent_id, effect_id=decision.get("effect_id") or tool
+                    agent_id=self.agent_id,
+                    effect_id=decision.get("effect_id") or tool,
+                    params=params,
                 )
                 decision = self.gateway.authorize(
                     agent_id=self.agent_id, tool_name=tool, params=params

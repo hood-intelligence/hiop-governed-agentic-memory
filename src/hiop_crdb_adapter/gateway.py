@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 import uuid
 from typing import Any
@@ -9,11 +11,14 @@ from typing import Any
 from .effect_classes import EFFECT_CATALOG, canonicalize
 from .memory_store import MemoryStore
 
+APPROVAL_TTL_SECONDS = 300.0
+
 
 class AuthorityGateway:
     def __init__(self, memory: MemoryStore) -> None:
         self.memory = memory
-        self.elevated: set[tuple[str, str]] = set()  # (agent_id, effect_id)
+        # (agent_id, effect_id, params_sha256) -> expiry timestamp; single-use
+        self.approvals: dict[tuple[str, str, str], float] = {}
         self.executed: list[dict[str, Any]] = []
 
     def authorize(
@@ -38,7 +43,9 @@ class AuthorityGateway:
 
         meta = EFFECT_CATALOG.get(canonical, {"tier": "critical"})
         allowed = list(policy.get("allowed_effects") or [])
-        elevated = (agent_id, canonical) in self.elevated
+        # Human approval is bound to the exact approved parameters, is single-use
+        # and expires; it is consumed here so it cannot authorize a later request.
+        elevated = self._consume_approval(agent_id, canonical, params)
 
         if elevated:
             return self._permit(policy, agent_id, canonical, tool_name, params, "human_elevated")
@@ -61,14 +68,37 @@ class AuthorityGateway:
             require_approval=meta.get("tier") in ("elevated", "critical"),
         )
 
-    def human_approve(self, *, agent_id: str, effect_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _params_fingerprint(params: dict | None) -> str:
+        blob = json.dumps(params or {}, sort_keys=True, default=str, separators=(",", ":"))
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+    def _consume_approval(self, agent_id: str, canonical: str, params: dict | None) -> bool:
+        key = (agent_id, canonical, self._params_fingerprint(params))
+        expires_at = self.approvals.pop(key, None)
+        return expires_at is not None and expires_at >= time.time()
+
+    def human_approve(
+        self,
+        *,
+        agent_id: str,
+        effect_id: str,
+        params: dict | None = None,
+        ttl_seconds: float = APPROVAL_TTL_SECONDS,
+    ) -> dict[str, Any]:
         c = canonicalize(effect_id) or effect_id
-        self.elevated.add((agent_id, c))
+        fingerprint = self._params_fingerprint(params)
+        now = time.time()
+        # Drop expired approvals, then record this single-use, parameter-bound one.
+        self.approvals = {k: v for k, v in self.approvals.items() if v >= now}
+        self.approvals[(agent_id, c, fingerprint)] = now + ttl_seconds
         rec = self._receipt(
             {
                 "outcome": "HUMAN_APPROVAL_GRANTED",
                 "agent_id": agent_id,
                 "effect_id": c,
+                "params_sha256": fingerprint,
+                "expires_at": now + ttl_seconds,
             }
         )
         return {"ok": True, "receipt": rec}
