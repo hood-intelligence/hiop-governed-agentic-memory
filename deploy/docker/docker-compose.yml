@@ -3,9 +3,12 @@ services:
   cockroach:
     image: cockroachdb/cockroach:latest-v24.2
     command: start-single-node --insecure --http-addr=0.0.0.0:8080
+    # --insecure disables authentication and TLS, so both listeners are published
+    # to the host loopback interface only. The in-container 0.0.0.0 bind is
+    # required for Docker port publishing and is not reachable from the LAN.
     ports:
-      - "26257:26257"
-      - "8080:8080"
+      - "127.0.0.1:26257:26257"
+      - "127.0.0.1:8080:8080"
     volumes:
       - crdb_data:/cockroach/cockroach-data
     healthcheck:
