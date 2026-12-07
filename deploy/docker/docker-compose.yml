@@ -4,8 +4,10 @@ services:
     image: cockroachdb/cockroach:latest-v24.2
     command: start-single-node --insecure --http-addr=0.0.0.0:8080
     ports:
-      - "26257:26257"
-      - "8080:8080"
+      # --insecure disables authentication and TLS, so publish on loopback only.
+      # Do not widen these bindings; use a secure cluster (certs + SQL users) instead.
+      - "127.0.0.1:26257:26257"
+      - "127.0.0.1:8080:8080"
     volumes:
       - crdb_data:/cockroach/cockroach-data
     healthcheck:
