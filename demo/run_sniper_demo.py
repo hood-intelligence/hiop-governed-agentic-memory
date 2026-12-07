@@ -11,12 +11,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("HIOP_MEMORY_MODE", "fixture")
 
-from hood_agent_memory.api import HoodAgentMemoryService  # noqa: E402
+from hood_agent_memory.api import HoodAgentMemoryService, Principal  # noqa: E402
 
 
 def main() -> int:
     svc = HoodAgentMemoryService()
-    out = svc.handle("POST", "/v1/agent/demo/sniper", {})
+    # Local, trusted in-process invocation: scope is fixed by the operator.
+    out = svc.handle(
+        "POST",
+        "/v1/agent/demo/sniper",
+        {},
+        principal=Principal(agent_id="ops-memory-agent", tenant_id="tenant-mission"),
+    )
     print(json.dumps(out, indent=2, default=str))
     path = ROOT / "data" / "sniper_last_run.json"
     path.parent.mkdir(parents=True, exist_ok=True)
