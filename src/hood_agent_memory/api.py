@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -24,6 +25,18 @@ from hiop_crdb_adapter.effect_classes import ALIASES  # noqa: E402
 
 ALIASES.setdefault("market.offer_submit", "market.offer_submit")
 ALIASES.setdefault("submit_offer", "market.offer_submit")
+
+
+DEMO_AGENT_ID = "ops-memory-agent"
+DEMO_TENANT_ID = "tenant-mission"
+
+
+@dataclass(frozen=True)
+class Principal:
+    """Authenticated caller scope, established by the mounting adapter."""
+
+    agent_id: str
+    tenant_id: str
 
 
 class HoodAgentMemoryService:
@@ -60,6 +73,9 @@ class HoodAgentMemoryService:
             hits = self.memory.semantic_search(agent_id=agent_id, query=q, limit=10)
         else:
             hits = self.memory.recall(agent_id=agent_id, kind=kind, limit=20)
+        tenant_id = query.get("tenant_id")
+        if tenant_id:
+            hits = [h for h in hits if h.get("tenant_id") == tenant_id]
         return {
             "ok": True,
             "hits": hits,
@@ -102,27 +118,82 @@ class HoodAgentMemoryService:
         decision = body.get("decision") or {}
         return self.gateway.execute(decision)
 
-    def receipt(self, receipt_id: str) -> dict[str, Any]:
+    def receipt(self, receipt_id: str, agent_id: str | None = None) -> dict[str, Any]:
         for r in self.memory.all_receipts():
             if r.get("receipt_id") == receipt_id:
+                # When a scope is supplied, a receipt owned by another agent is
+                # indistinguishable from a missing one.
+                if agent_id is not None and r.get("agent_id") != agent_id:
+                    continue
                 return {"ok": True, "receipt": r}
         return {"ok": False, "error": "not_found"}
 
-    def handle(self, method: str, path: str, body: dict | None = None, query: dict | None = None) -> dict[str, Any]:
-        body = body or {}
-        query = query or {}
-        if method == "POST" and path.rstrip("/") == "/v1/agent/memory":
-            return self.remember(body)
-        if method == "GET" and path.rstrip("/") == "/v1/agent/memory/search":
-            return self.search(query)
-        if method == "POST" and path.rstrip("/") == "/v1/agent/decision":
-            return self.decide(body)
-        if method == "POST" and path.rstrip("/") == "/v1/agent/action":
-            return self.act(body)
-        if method == "GET" and path.rstrip("/") == "/v1/agent/receipt":
-            return self.receipt(query.get("receipt_id") or "")
-        if method == "POST" and path.rstrip("/") == "/v1/agent/demo/sniper":
-            from hood_agent_memory.sniper_demo import run_sniper_demo
+    @staticmethod
+    def _forbidden(reason: str) -> dict[str, Any]:
+        return {"ok": False, "error": "forbidden", "reason": reason}
 
-            return run_sniper_demo(self)
-        return {"ok": False, "error": "not_found", "path": path}
+    def handle(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        query: dict | None = None,
+        principal: Principal | None = None,
+    ) -> dict[str, Any]:
+        """Dispatch a request on behalf of an authenticated ``principal``.
+
+        ``principal`` must be derived by the mounting adapter from verified
+        credentials, never from the request body, query or headers. Requests
+        without a principal are rejected; request-supplied ``agent_id`` /
+        ``tenant_id`` values must match the principal or are rejected.
+        """
+        body = dict(body or {})
+        query = dict(query or {})
+        route = path.rstrip("/")
+        known = {
+            ("POST", "/v1/agent/memory"),
+            ("GET", "/v1/agent/memory/search"),
+            ("POST", "/v1/agent/decision"),
+            ("POST", "/v1/agent/action"),
+            ("GET", "/v1/agent/receipt"),
+            ("POST", "/v1/agent/demo/sniper"),
+        }
+        if (method, route) not in known:
+            return {"ok": False, "error": "not_found", "path": path}
+        if (
+            not isinstance(principal, Principal)
+            or not principal.agent_id
+            or not principal.tenant_id
+        ):
+            return {"ok": False, "error": "unauthorized"}
+
+        # Request-supplied identifiers may only restate the authenticated scope.
+        supplied = body if method == "POST" else query
+        for field, bound in (("agent_id", principal.agent_id), ("tenant_id", principal.tenant_id)):
+            value = supplied.get(field)
+            if value not in (None, "") and value != bound:
+                return self._forbidden(f"{field}_not_in_scope")
+            supplied[field] = bound
+
+        if route == "/v1/agent/memory":
+            return self.remember(body)
+        if route == "/v1/agent/memory/search":
+            return self.search(query)
+        if route == "/v1/agent/decision":
+            policy = self.memory.load_policy(principal.agent_id)
+            if policy and policy.get("tenant_id") != principal.tenant_id:
+                return self._forbidden("policy_not_in_tenant_scope")
+            return self.decide(body)
+        if route == "/v1/agent/action":
+            decision = body.get("decision") or {}
+            if not isinstance(decision, dict) or decision.get("agent_id") != principal.agent_id:
+                return self._forbidden("decision_not_in_scope")
+            return self.act(body)
+        if route == "/v1/agent/receipt":
+            return self.receipt(query.get("receipt_id") or "", agent_id=principal.agent_id)
+        # /v1/agent/demo/sniper writes fixture data for the demo agent only.
+        if (principal.agent_id, principal.tenant_id) != (DEMO_AGENT_ID, DEMO_TENANT_ID):
+            return self._forbidden("demo_not_in_scope")
+        from hood_agent_memory.sniper_demo import run_sniper_demo
+
+        return run_sniper_demo(self)
